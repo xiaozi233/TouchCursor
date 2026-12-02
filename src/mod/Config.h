@@ -12,9 +12,10 @@
 namespace touch_cursor {
 
 struct ModConfig {
-    int           hotkey          = detail::kDefaultHotkey; // Virtual-Key code, default VK_F8 (0x77 / 119)
-    std::uint32_t minTapHoldMs    = detail::kDefaultMinTapHoldMs;
-    std::uint32_t cursorRefreshMs = detail::kDefaultCursorRefreshMs;
+    int           hotkey           = detail::kDefaultHotkey; // Virtual-Key code, default VK_F8 (0x77 / 119)
+    std::uint32_t minTapHoldMs     = detail::kDefaultMinTapHoldMs;
+    std::uint32_t cursorRefreshMs  = detail::kDefaultCursorRefreshMs;
+    float         touchCircleScale = detail::kDefaultTouchCircleScale;
 };
 
 inline ModConfig loadOrCreateConfig(std::filesystem::path const& path) {
@@ -34,6 +35,9 @@ inline ModConfig loadOrCreateConfig(std::filesystem::path const& path) {
                 if (auto it = j.find("cursor_refresh_ms"); it != j.end() && it->is_number_unsigned()) {
                     cfg.cursorRefreshMs = std::clamp<std::uint32_t>(it->get<std::uint32_t>(), 50, 2000);
                 }
+                if (auto it = j.find("touch_circle_scale"); it != j.end() && it->is_number()) {
+                    cfg.touchCircleScale = std::clamp(it->get<float>(), 0.5f, 2.0f);
+                }
                 return cfg;
             }
         }
@@ -42,9 +46,10 @@ inline ModConfig loadOrCreateConfig(std::filesystem::path const& path) {
         std::ofstream out(path);
         if (out) {
             nlohmann::json j = {
-                {"hotkey",            cfg.hotkey         },
-                {"min_tap_hold_ms",   cfg.minTapHoldMs   },
-                {"cursor_refresh_ms", cfg.cursorRefreshMs},
+                {"hotkey",             cfg.hotkey          },
+                {"min_tap_hold_ms",    cfg.minTapHoldMs    },
+                {"cursor_refresh_ms",  cfg.cursorRefreshMs },
+                {"touch_circle_scale", cfg.touchCircleScale},
             };
             out << j.dump(4) << '\n';
         }

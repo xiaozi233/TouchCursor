@@ -12,20 +12,30 @@
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
 #include "mc/client/game/MinecraftGame.h"
+#include "mc/client/gui/GuiData.h"
+#include "mc/client/gui/SceneType.h"
+#include "mc/client/gui/controls/renderers/HudProgressRenderer.h"
+#include "mc/client/input/ClientInputHandler.h"
 #include "mc/client/input/MinecraftInputHandler.h"
 #include "mc/client/options/IOptionRegistry.h"
 #include "mc/deps/application/AppPlatform.h"
 #include "mc/deps/input/ControllerIDtoClientMap.h"
+#include "mc/deps/input/InputEventQueue.h"
+#include "mc/deps/input/InputMode.h"
 #include "mc/deps/input/Mouse.h"
 #include "mc/deps/input/MouseAction.h"
 #include "mc/deps/input/MouseDevice.h"
+#include "mc/deps/input/MouseMapper.h"
+#include "mc/deps/input/TouchMapper.h"
 #include "mc/deps/input/win/HIDControllerGameCoreDesktop.h"
 
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <string>
+#include <string_view>
 
 namespace touch_cursor {
 
@@ -34,7 +44,9 @@ namespace {
 using detail::CallbackDomain;
 using detail::CallbackLifecycle;
 using detail::TouchModeGate;
+using detail::TouchModePhase;
 using detail::TouchModeReason;
+using detail::TouchTickAction;
 
 bool isFatalSehCode(DWORD code) {
     switch (code) {
@@ -89,13 +101,44 @@ int ensureCursorVisibleAtZero(int(WINAPI* fn)(BOOL)) {
     return count;
 }
 
-ll::memory::FuncPtr gClipCursorTarget = nullptr;
-ll::memory::FuncPtr gOrigClipCursor   = nullptr;
-ll::memory::FuncPtr gShowCursorTarget = nullptr;
-ll::memory::FuncPtr gOrigShowCursor   = nullptr;
-bool                gClipCursorHooked = false;
-bool                gShowCursorHooked = false;
-bool                gGrabMouseHooked  = false;
+ll::memory::FuncPtr gClipCursorTarget              = nullptr;
+ll::memory::FuncPtr gOrigClipCursor                = nullptr;
+ll::memory::FuncPtr gShowCursorTarget              = nullptr;
+ll::memory::FuncPtr gOrigShowCursor                = nullptr;
+bool                gClipCursorHooked              = false;
+bool                gShowCursorHooked              = false;
+bool                gGrabMouseHooked               = false;
+bool                gReleaseMouseHooked            = false;
+bool                gRefocusMouseHooked            = false;
+bool                gMcGameGrabMouseHooked         = false;
+bool                gMcGameRefocusMouseHooked      = false;
+bool                gAppPlatformRefocusMouseHooked = false;
+bool                gInputTickHooked               = false;
+bool                gMouseMapperTickHooked         = false;
+bool                gTouchMapperTickHooked         = false;
+bool                gTouchGameplayHooked           = false;
+bool                gGetCurrentInputModeHooked     = false;
+bool                gDpiHooked                     = false;
+bool                gProgressFrameHooked           = false;
+
+thread_local int  gHudProgressDpiOverride = 0;
+thread_local bool gReadingRealInputMode   = false;
+
+struct ScopedDpiOverride {
+    int previous;
+    explicit ScopedDpiOverride(int dpi) noexcept : previous(gHudProgressDpiOverride) { gHudProgressDpiOverride = dpi; }
+    ~ScopedDpiOverride() { gHudProgressDpiOverride = previous; }
+    ScopedDpiOverride(ScopedDpiOverride const&)            = delete;
+    ScopedDpiOverride& operator=(ScopedDpiOverride const&) = delete;
+};
+
+struct ScopedRealInputModeRead {
+    bool previous;
+    ScopedRealInputModeRead() noexcept : previous(gReadingRealInputMode) { gReadingRealInputMode = true; }
+    ~ScopedRealInputModeRead() { gReadingRealInputMode = previous; }
+    ScopedRealInputModeRead(ScopedRealInputModeRead const&)            = delete;
+    ScopedRealInputModeRead& operator=(ScopedRealInputModeRead const&) = delete;
+};
 
 constexpr UINT kTouchCursorMessage = WM_APP + 0x4C51;
 
@@ -129,6 +172,7 @@ LRESULT CALLBACK touchCursorHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         auto* message = reinterpret_cast<MSG*>(lParam);
         if (message && message->message == kTouchCursorMessage) {
             ClipCursor(nullptr);
+            ReleaseCapture();
             ensureCursorVisibleAtZero(reinterpret_cast<int(WINAPI*)(BOOL)>(gOrigShowCursor));
         }
     }
@@ -284,8 +328,16 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto&                    mod = TouchCursorMod::getInstance();
     CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Mouse);
-    if (scope.admitted() && mod.handleMouseFeed(this)) {
-        return;
+    if (scope.admitted()) {
+        switch (mod.handleMouseFeed(this)) {
+        case detail::MouseFeedAction::Drop:
+            return;
+        case detail::MouseFeedAction::ZeroDelta:
+            origin(actionButtonId, buttonData, x, y, 0, 0, forceMotionlessPointer);
+            return;
+        case detail::MouseFeedAction::Pass:
+            break;
+        }
     }
     origin(actionButtonId, buttonData, x, y, dx, dy, forceMotionlessPointer);
 };
@@ -308,8 +360,57 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto&                    mod = TouchCursorMod::getInstance();
     CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Tick);
-    if (scope.admitted()) mod.beforeInputHandlerTick();
+    IClientInstance*         client = nullptr;
+    TickTransitionState      transition{};
+    if (scope.admitted()) {
+        guardedCall([&] { client = primaryClient.get(); });
+        transition = mod.beforeInputHandlerTick(client);
+    }
     origin(mcGame, primaryClient, map, allowMultipleClients);
+    if (scope.admitted()) {
+        mod.afterInputHandlerTick(client, transition);
+    }
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    MouseMapperTickHook,
+    ll::memory::HookPriority::Normal,
+    MouseMapper,
+    &MouseMapper::$tick,
+    bool,
+    InputEventQueue&                                            eventQueue,
+    Bedrock::NotNullNonOwnerPtr<ControllerIDtoClientMap> const& map
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Tick);
+    if (!scope.admitted()) return origin(eventQueue, map);
+    if (mod.shouldBlockMouseMapper()) {
+        mod.clearPendingMouseInputs();
+        return false;
+    }
+    bool const active = origin(eventQueue, map);
+    // InputHandler keeps its last mode (Touch) after synthetic touches stop and
+    // only switches when MouseMapper reports activity. Force that report once so
+    // the native input-mode change (and HUD teardown) happens on toggle-off
+    // instead of waiting for the user to move the mouse.
+    if (mod.shouldForceMouseModeTransition()) return true;
+    return active;
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    TouchMapperTickHook,
+    ll::memory::HookPriority::Normal,
+    TouchMapper,
+    &TouchMapper::$tick,
+    bool,
+    InputEventQueue&                                            eventQueue,
+    Bedrock::NotNullNonOwnerPtr<ControllerIDtoClientMap> const& map
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Tick);
+    bool const               active = origin(eventQueue, map);
+    if (scope.admitted() && mod.shouldForceTouchMapperActive()) return true;
+    return active;
 };
 
 LL_TYPE_INSTANCE_HOOK(
@@ -321,11 +422,108 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto&                    mod = TouchCursorMod::getInstance();
     CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Cursor);
-    if (scope.admitted() && !mod.allowCursorClip()) {
-        ClipCursor(nullptr);
-        return;
+    if (scope.admitted()) {
+        mod.syncUiStateFromClient(this);
+        if (!mod.allowCursorClip()) {
+            mod.requestCursorUnclip();
+            return;
+        }
     }
     origin();
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    ReleaseMouseHook,
+    ll::memory::HookPriority::Normal,
+    ClientInstance,
+    &ClientInstance::$releaseMouse,
+    void
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Cursor);
+    if (scope.admitted()) mod.syncUiStateFromClient(this);
+    origin();
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    RefocusMouseHook,
+    ll::memory::HookPriority::Normal,
+    ClientInstance,
+    &ClientInstance::$refocusMouse,
+    void,
+    bool lostMouse
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Cursor);
+    if (scope.admitted()) {
+        mod.syncUiStateFromClient(this);
+        if (!mod.allowCursorClip()) {
+            mod.requestCursorUnclip();
+            return;
+        }
+    }
+    origin(lostMouse);
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    MinecraftGameGrabMouseHook,
+    ll::memory::HookPriority::Normal,
+    MinecraftGame,
+    &MinecraftGame::$grabMouse,
+    void
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Cursor);
+    if (scope.admitted()) {
+        if (auto client = ll::service::getClientInstance()) {
+            mod.syncUiStateFromClient(&*client);
+        }
+        if (!mod.allowCursorClip()) {
+            mod.requestCursorUnclip();
+            return;
+        }
+    }
+    origin();
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    MinecraftGameRefocusMouseHook,
+    ll::memory::HookPriority::Normal,
+    MinecraftGame,
+    &MinecraftGame::$refocusMouse,
+    void,
+    bool lostMouse
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Cursor);
+    if (scope.admitted()) {
+        if (auto client = ll::service::getClientInstance()) {
+            mod.syncUiStateFromClient(&*client);
+        }
+        if (!mod.allowCursorClip()) {
+            mod.requestCursorUnclip();
+            return;
+        }
+    }
+    origin(lostMouse);
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    AppPlatformRefocusMouseHook,
+    ll::memory::HookPriority::Normal,
+    AppPlatform,
+    &AppPlatform::$refocusMouse,
+    bool,
+    bool lostMouse,
+    bool oldMouseGrabbed
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Cursor);
+    if (scope.admitted() && !mod.allowCursorClip()) {
+        mod.requestCursorUnclip();
+        return oldMouseGrabbed;
+    }
+    return origin(lostMouse, oldMouseGrabbed);
 };
 
 LL_TYPE_INSTANCE_HOOK(
@@ -339,6 +537,73 @@ LL_TYPE_INSTANCE_HOOK(
     CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Focus);
     if (scope.admitted()) mod.onAppFocusLost();
     origin();
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    TouchGameplayAllowedHook,
+    ll::memory::HookPriority::Normal,
+    ClientInputHandler,
+    &ClientInputHandler::isTouchGameplayAllowed,
+    bool
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Tick);
+    if (scope.admitted()) {
+        if (mod.touchGameplayRequested()) return true;
+        // Touch mode was just switched off but InputHandler still reports Touch
+        // until a real mouse event arrives; do not keep the touch HUD alive.
+        if (mod.shouldSuppressTouchGameplay()) return false;
+    }
+    return origin();
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    GetCurrentInputModeHook,
+    ll::memory::HookPriority::Normal,
+    ClientInstance,
+    &ClientInstance::$getCurrentInputMode,
+    InputMode
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Tick);
+    if (!scope.admitted() || gReadingRealInputMode) return origin();
+    if (mod.shouldReportTouchInputMode(this)) return InputMode::Touch;
+    InputMode const real = origin();
+    if (int const restored = mod.restoreReportedInputMode(static_cast<int>(real)); restored != 0) {
+        return static_cast<InputMode>(restored);
+    }
+    return real;
+};
+
+LL_TYPE_INSTANCE_HOOK(GetDpiHook, ll::memory::HookPriority::Normal, AppPlatform, &AppPlatform::$getDpi, int) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Event);
+    if (scope.admitted() && gHudProgressDpiOverride > 0) return gHudProgressDpiOverride;
+    return origin();
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    HudProgressFrameUpdateHook,
+    ll::memory::HookPriority::Normal,
+    HudProgressRenderer,
+    &HudProgressRenderer::$frameUpdate,
+    void,
+    MinecraftUIFrameUpdateContext& frameUpdateContext,
+    UIControl&                     owner
+) {
+    auto&                    mod = TouchCursorMod::getInstance();
+    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Event);
+    if (!scope.admitted()) {
+        origin(frameUpdateContext, owner);
+        return;
+    }
+    int const targetDpi = mod.prepareProgressCircleRebuild();
+    if (targetDpi > 0) {
+        ScopedDpiOverride dpiGuard(targetDpi);
+        origin(frameUpdateContext, owner);
+        return;
+    }
+    origin(frameUpdateContext, owner);
 };
 
 TouchCursorMod& TouchCursorMod::getInstance() {
@@ -360,10 +625,13 @@ bool TouchCursorMod::load() {
 bool TouchCursorMod::enable() {
     mCallbacks.reopen();
     if (mRunning.exchange(true, std::memory_order_acq_rel)) return true;
+    mShuttingDown.store(false, std::memory_order_release);
+    mLastProgressCircleDpi.store(-1, std::memory_order_release);
 
     auto cleanupOnError = [&](char const* msg) {
         getSelf().getLogger().error("TouchCursor enable failed: {}", msg);
         mRunning.store(false, std::memory_order_release);
+        mShuttingDown.store(false, std::memory_order_release);
         attachListeners(false);
         mBeforeUiListener.reset();
         mAfterUiListener.reset();
@@ -374,12 +642,14 @@ bool TouchCursorMod::enable() {
     };
 
     try {
-        bool const keyOk    = setKeyHooks(true);
-        bool const mouseOk  = setMouseHook(true);
-        bool const inputOk  = setInputTickHook(true);
-        bool const cursorOk = setCursorHooks(true);
-        bool const focusOk  = setFocusHook(true);
-        if (!(keyOk && mouseOk && inputOk && cursorOk && focusOk)) {
+        bool const keyOk      = setKeyHooks(true);
+        bool const mouseOk    = setMouseHook(true);
+        bool const inputOk    = setInputTickHook(true);
+        bool const cursorOk   = setCursorHooks(true);
+        bool const focusOk    = setFocusHook(true);
+        bool const gameplayOk = setGameplayHook(true);
+        bool const progressOk = setProgressCircleHooks(true);
+        if (!(keyOk && mouseOk && inputOk && cursorOk && focusOk && gameplayOk && progressOk)) {
             cleanupOnError("hook installation failed");
             return false;
         }
@@ -389,6 +659,9 @@ bool TouchCursorMod::enable() {
         guardedCall([&] {
             if (auto client = ll::service::getClientInstance()) {
                 alreadyInWorld = client->getLocalPlayer() != nullptr;
+                mHotbarOnlyTouch.store(client->getOptions().isHotbarOnlyTouch(), std::memory_order_release);
+                mUiScreenOpen.store(!client->currentScreenShouldStealMouse(), std::memory_order_release);
+                mInControlCustomization.store(client->isInControlCustomization(), std::memory_order_release);
             }
         });
         mInWorld.store(alreadyInWorld, std::memory_order_release);
@@ -410,6 +683,7 @@ bool TouchCursorMod::enable() {
             CallbackLifecycle::Scope scope(mCallbacks, CallbackDomain::Event);
             if (!scope.admitted()) return;
             mInWorld.store(false, std::memory_order_release);
+            mInControlCustomization.store(false, std::memory_order_release);
             requestOff();
         });
         return true;
@@ -428,30 +702,34 @@ bool TouchCursorMod::disable() {
     if (!mRunning.load(std::memory_order_acquire)) return mCallbacks.closed() && mCallbacks.idle();
 
     bool const wasRequested = mBridge.requested();
-    if (wasRequested || mBridge.effective() || mBridge.cleanupPending() || mBridge.transitionPending()) {
+    mShuttingDown.store(true, std::memory_order_release);
+    if (wasRequested || mBridge.phase() != TouchModePhase::Inactive) {
         mBridge.request(false);
-        if (mBridge.effective() || mBridge.cleanupPending()) {
-            queueTransition(false);
-        }
-        if (!CallbackLifecycle::insideCallback()) {
+        if (mInWorld.load(std::memory_order_acquire) && !CallbackLifecycle::insideCallback()) {
             auto const deadline = GetTickCount64() + 500;
-            while ((mBridge.effective() || mBridge.cleanupPending() || mBridge.transitionPending())
-                   && GetTickCount64() < deadline) {
+            while (mBridge.phase() != TouchModePhase::Inactive && GetTickCount64() < deadline) {
                 Sleep(5);
             }
         }
-        if (mBridge.effective() || mBridge.cleanupPending() || mBridge.transitionPending()) {
+        if (mBridge.phase() != TouchModePhase::Inactive && mInWorld.load(std::memory_order_acquire)) {
+            mShuttingDown.store(false, std::memory_order_release);
             if (wasRequested) mBridge.request(true);
             return false;
         }
     }
 
     if (!drainCallbacks()) {
+        mShuttingDown.store(false, std::memory_order_release);
         if (wasRequested) mBridge.request(true);
         return false;
     }
 
     mRunning.store(false, std::memory_order_release);
+    mShuttingDown.store(false, std::memory_order_release);
+    mInControlCustomization.store(false, std::memory_order_release);
+    mRestoreInputMode.store(detail::kInputModeUndefined, std::memory_order_release);
+    mForcedMouseModeTransition.store(false, std::memory_order_release);
+    mLastProgressCircleDpi.store(-1, std::memory_order_release);
     mBridge.resetLocalState();
     releaseFreeCursorHook();
     mHotkeyDown.store(false, std::memory_order_release);
@@ -463,13 +741,178 @@ bool TouchCursorMod::disable() {
 }
 
 bool TouchCursorMod::allowCursorClip() const {
-    if (!mRunning.load(std::memory_order_acquire)) return true;
-    return !mBridge.effective();
+    return !detail::shouldSuppressMouseCaptureAndTurn(mBridge.phase(), buildGate());
 }
 
 bool TouchCursorMod::allowCursorHide() const {
-    if (!mRunning.load(std::memory_order_acquire)) return true;
-    return !mBridge.effective();
+    return !detail::shouldSuppressMouseCaptureAndTurn(mBridge.phase(), buildGate());
+}
+
+bool TouchCursorMod::touchSettingsAvailable() const {
+    return mRunning.load(std::memory_order_acquire) && !mShuttingDown.load(std::memory_order_acquire)
+        && mInWorld.load(std::memory_order_acquire) && !mHotbarOnlyTouch.load(std::memory_order_acquire);
+}
+
+bool TouchCursorMod::touchGameplayRequested() const {
+    if (!touchSettingsAvailable()) return false;
+    if (mInControlCustomization.load(std::memory_order_acquire)) return true;
+    return mBridge.requested() && isGameForeground();
+}
+
+bool TouchCursorMod::shouldForceTouchMapperActive() const {
+    return evaluateTouchMode(buildGate()) == TouchModeReason::None;
+}
+
+bool TouchCursorMod::shouldSuppressTouchGameplay() const {
+    return !mBridge.requested() && detail::isRestorableInputMode(mRestoreInputMode.load(std::memory_order_acquire));
+}
+
+bool TouchCursorMod::shouldForceMouseModeTransition() {
+    bool const force = detail::shouldForceMouseModeTransition(
+        mRestoreInputMode.load(std::memory_order_acquire),
+        mBridge.requested(),
+        mRunning.load(std::memory_order_acquire) && !mShuttingDown.load(std::memory_order_acquire),
+        mInWorld.load(std::memory_order_acquire)
+    );
+    if (force) mForcedMouseModeTransition.store(true, std::memory_order_release);
+    return force;
+}
+
+int TouchCursorMod::restoreReportedInputMode(int realMode) {
+    int const saved = mRestoreInputMode.load(std::memory_order_acquire);
+    if (!detail::isRestorableInputMode(saved) || mBridge.requested()) return detail::kInputModeUndefined;
+    if (realMode != detail::kInputModeTouch) {
+        // InputHandler has genuinely left Touch (real mouse/gamepad input), so
+        // the stale mode is gone and no further override is needed.
+        mRestoreInputMode.store(detail::kInputModeUndefined, std::memory_order_release);
+        return detail::kInputModeUndefined;
+    }
+    return saved;
+}
+
+bool TouchCursorMod::shouldBlockMouseMapper() {
+    if (auto client = ll::service::getClientInstance()) {
+        syncUiStateFromClient(&*client);
+    }
+    return shouldInterceptMouseAndCursor(mBridge.phase(), buildGate());
+}
+
+bool TouchCursorMod::shouldReportTouchInputMode(IClientInstance const* client) const {
+    if (!client || !touchSettingsAvailable()) return false;
+    ScopedRealInputModeRead guard;
+    bool                    inCustomization = false;
+    if (guardedCall([&] { inCustomization = client->isInControlCustomization(); }) && inCustomization) {
+        return true;
+    }
+    std::uint32_t topType = 0;
+    if (!guardedCall([&] { topType = static_cast<std::uint32_t>(client->getTopSceneType()); })) {
+        return false;
+    }
+    bool const isHud = (topType & static_cast<std::uint32_t>(ui::SceneType::HudScene)) != 0
+                    || !mUiScreenOpen.load(std::memory_order_acquire);
+    if (detail::isSettingsInputModeScene(topType, isHud)) return true;
+    if (!isHud
+        && (topType == static_cast<std::uint32_t>(ui::SceneType::None)
+            || topType == static_cast<std::uint32_t>(ui::SceneType::DefaultScene))) {
+        try {
+            std::string const name       = client->getTopScreenName();
+            auto              containsCi = [&](std::string_view needle) {
+                if (name.size() < needle.size()) return false;
+                for (std::size_t i = 0; i + needle.size() <= name.size(); ++i) {
+                    bool match = true;
+                    for (std::size_t j = 0; j < needle.size(); ++j) {
+                        char const c = static_cast<char>(std::tolower(static_cast<unsigned char>(name[i + j])));
+                        if (c != needle[j]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) return true;
+                }
+                return false;
+            };
+            return containsCi("settings") || containsCi("hbui") || containsCi("pause") || containsCi("touch");
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+void TouchCursorMod::clearPendingMouseInputs() {
+    guardedCall([&] {
+        auto& mouse = Mouse::_instance();
+        if (!mouse._inputs.get().empty()) {
+            mouse._inputs.get().clear();
+        }
+        std::fill_n(mouse._buttonStates, std::size(mouse._buttonStates), 0);
+    });
+}
+
+void TouchCursorMod::requestCursorUnclip() {
+    mNextCursorRefreshMs.store(0, std::memory_order_release);
+    ClipCursor(nullptr);
+    ReleaseCapture();
+    ensureFreeCursorOnWindowThread();
+}
+
+void TouchCursorMod::syncUiStateFromClient(IClientInstance* client) {
+    if (!client) return;
+    guardedCall([&] {
+        mInWorld.store(client->getLocalPlayer() != nullptr, std::memory_order_release);
+        mHotbarOnlyTouch.store(client->getOptions().isHotbarOnlyTouch(), std::memory_order_release);
+        // currentScreenShouldStealMouse() is true on hud_screen and false on pause/inventory/chat screens.
+        mUiScreenOpen.store(!client->currentScreenShouldStealMouse(), std::memory_order_release);
+        mInControlCustomization.store(client->isInControlCustomization(), std::memory_order_release);
+    });
+}
+
+void TouchCursorMod::captureRestoreInputMode(IClientInstance* client) {
+    if (detail::isRestorableInputMode(mRestoreInputMode.load(std::memory_order_acquire))) return;
+    int mode = detail::kInputModeMouse;
+    if (client) {
+        guardedCall([&] {
+            if (auto* input = client->getInput()) mode = static_cast<int>(input->getCurrentInputMode());
+        });
+    }
+    if (!detail::isRestorableInputMode(mode)) mode = detail::kInputModeMouse;
+    mRestoreInputMode.store(mode, std::memory_order_release);
+}
+
+int TouchCursorMod::prepareProgressCircleRebuild() {
+    if (!mRunning.load(std::memory_order_acquire) || mShuttingDown.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    auto clientOpt = ll::service::getClientInstance();
+    if (!clientOpt) return 0;
+    IClientInstance* client = &*clientOpt;
+
+    // Keep NonOwnerPointer / NotNullNonOwnerPtr outside raw SEH frames.
+    Bedrock::NotNullNonOwnerPtr<GuiData> guiPtr = client->getGuiData();
+    GuiData*                             gui    = guiPtr.get();
+    if (!gui) return 0;
+
+    float width  = 0.0f;
+    float height = 0.0f;
+    if (!guardedCall([&] {
+            auto const& size = gui->mScreenSizeData->clientScreenSize;
+            width            = size->x;
+            height           = size->y;
+        })) {
+        return 0;
+    }
+
+    bool const active    = mBridge.requested();
+    int const  targetDpi = active ? detail::computeTouchCircleDpi(width, height, mConfig.touchCircleScale) : 0;
+    if (targetDpi != mLastProgressCircleDpi.load(std::memory_order_acquire)) {
+        if (guardedCall([&] {
+                gui->mRcFeedbackOuter->reset();
+                gui->mRcFeedbackInner->reset();
+            })) {
+            mLastProgressCircleDpi.store(targetDpi, std::memory_order_release);
+        }
+    }
+    return targetDpi;
 }
 
 bool TouchCursorMod::handleHotkey(int keyCode, bool down, bool hardwareOrigin) {
@@ -478,7 +921,8 @@ bool TouchCursorMod::handleHotkey(int keyCode, bool down, bool hardwareOrigin) {
         mHotkeyDown.store(false, std::memory_order_release);
         return false;
     }
-    if (!hardwareOrigin || !mRunning.load(std::memory_order_acquire) || !mInWorld.load(std::memory_order_acquire)) {
+    if (!hardwareOrigin || !mRunning.load(std::memory_order_acquire) || mShuttingDown.load(std::memory_order_acquire)
+        || !mInWorld.load(std::memory_order_acquire)) {
         return false;
     }
     if (mHotkeyDown.exchange(true, std::memory_order_acq_rel)) return true;
@@ -496,18 +940,124 @@ bool TouchCursorMod::handleHotkey(int keyCode, bool down, bool hardwareOrigin) {
     return true;
 }
 
-bool TouchCursorMod::handleMouseFeed(void const* self) {
-    return mBridge.onMouseFeed(self, mInjecting.load(std::memory_order_acquire));
+detail::MouseFeedAction TouchCursorMod::handleMouseFeed(void const* self) {
+    if (self != &Mouse::_instance() || mInjecting.load(std::memory_order_acquire)) {
+        return detail::MouseFeedAction::Pass;
+    }
+    TouchModeGate const  gate  = buildGate();
+    TouchModePhase const phase = mBridge.phase();
+    if (detail::shouldInterceptMouseAndCursor(phase, gate)) {
+        return detail::MouseFeedAction::Drop;
+    }
+    if (detail::shouldSuppressMouseCaptureAndTurn(phase, gate)) {
+        return detail::MouseFeedAction::ZeroDelta;
+    }
+    return detail::MouseFeedAction::Pass;
 }
 
-void TouchCursorMod::beforeInputHandlerTick() {
-    if (mBridge.effective()) mBridge.onFrame(GetTickCount64());
+TickTransitionState TouchCursorMod::beforeInputHandlerTick(IClientInstance* client) {
+    TickTransitionState state{};
+    if (!mRunning.load(std::memory_order_acquire)) return state;
+    if (!client) {
+        if (auto fallback = ll::service::getClientInstance()) client = &*fallback;
+    }
+
+    if (client) {
+        syncUiStateFromClient(client);
+    }
+
+    TouchModeGate const   gate   = buildGate();
+    TouchModeReason const reason = evaluateTouchMode(gate);
+    mBridge.setReason(reason);
+
+    std::uint64_t const   nowMs  = GetTickCount64();
+    TouchTickAction const action = detail::planInputTick(mBridge.phase(), gate);
+
+    switch (action) {
+    case TouchTickAction::Enter:
+        captureRestoreInputMode(client);
+        if (client) guardedCall([&] { client->releaseMouse(); });
+        requestCursorUnclip();
+        clearPendingMouseInputs();
+        if (!mBridge.start()) {
+            if (client && gate.inWorld && gate.foreground && !gate.uiScreen && !mBridge.requested()) {
+                guardedCall([&] { client->grabMouse(); });
+            }
+        }
+        break;
+    case TouchTickAction::ActivePump:
+        clearPendingMouseInputs();
+        mBridge.onFrame(nowMs);
+        break;
+    case TouchTickAction::ExitStep1Release:
+        mBridge.releasePointers();
+        state.finishStopAfterOrigin = true;
+        break;
+    case TouchTickAction::ExitImmediate:
+        state.finishStopAfterOrigin = true;
+        break;
+    case TouchTickAction::None:
+        break;
+    }
+    return state;
+}
+
+void TouchCursorMod::afterInputHandlerTick(IClientInstance* client, TickTransitionState state) {
+    if (!mRunning.load(std::memory_order_acquire)) return;
+    if (!client) {
+        if (auto fallback = ll::service::getClientInstance()) client = &*fallback;
+    }
+
+    if (state.finishStopAfterOrigin) {
+        mBridge.finishStop();
+        guardedCall([&] {
+            auto& mouse = Mouse::_instance();
+            if (mouse._inputs.get().empty()) {
+                std::fill_n(mouse._buttonStates, std::size(mouse._buttonStates), 0);
+                short x = static_cast<short>(mBridge.lastX());
+                short y = static_cast<short>(mBridge.lastY());
+                POINT cursor{};
+                if (GetCursorPos(&cursor)) {
+                    HWND  window = GetForegroundWindow();
+                    DWORD pid    = 0;
+                    if (window) GetWindowThreadProcessId(window, &pid);
+                    if (window && pid == GetCurrentProcessId() && ScreenToClient(window, &cursor)) {
+                        x = static_cast<short>(std::clamp<LONG>(cursor.x, -32768L, 32767L));
+                        y = static_cast<short>(std::clamp<LONG>(cursor.y, -32768L, 32767L));
+                    }
+                }
+                InjectionScope injecting(mInjecting);
+                mouse.feed(0, 0, x, y, 0, 0, true);
+            }
+        });
+        releaseFreeCursorHook();
+        if (client) syncUiStateFromClient(client);
+        if (client && !mBridge.requested() && mRunning.load(std::memory_order_acquire)
+            && !mShuttingDown.load(std::memory_order_acquire) && mInWorld.load(std::memory_order_acquire)
+            && isGameForeground() && !mUiScreenOpen.load(std::memory_order_acquire)
+            && !mInControlCustomization.load(std::memory_order_acquire)) {
+            guardedCall([&] { client->grabMouse(); });
+        }
+    }
+
+    // Once the forced MouseMapper report has been consumed by InputHandler,
+    // check whether the real mode left Touch; the stale-mode workaround is then
+    // no longer needed and must not outlive the transition.
+    if (client && mForcedMouseModeTransition.exchange(false, std::memory_order_acq_rel)
+        && mRestoreInputMode.load(std::memory_order_acquire) != detail::kInputModeUndefined) {
+        int realMode = detail::kInputModeTouch;
+        guardedCall([&] {
+            if (auto* input = client->getInput()) realMode = static_cast<int>(input->getCurrentInputMode());
+        });
+        if (realMode != detail::kInputModeTouch) {
+            mRestoreInputMode.store(detail::kInputModeUndefined, std::memory_order_release);
+        }
+    }
 }
 
 void TouchCursorMod::onAppFocusLost() {
     mHotkeyDown.store(false, std::memory_order_release);
-    if (mBridge.effective()) ClipCursor(nullptr);
-    if (mBridge.effective() || mBridge.cleanupPending()) queueTransition(false);
+    if (shouldInterceptMouseAndCursor(mBridge.phase(), buildGate())) ClipCursor(nullptr);
 }
 
 void TouchCursorMod::noteClipCursorThread(bool nonNull) {
@@ -521,41 +1071,42 @@ void TouchCursorMod::noteShowCursorThread(bool hide) {
 void TouchCursorMod::requestOff() {
     mBridge.request(false);
     mHotkeyDown.store(false, std::memory_order_release);
-    if (mBridge.effective() || mBridge.cleanupPending()) queueTransition(false);
-    else releaseFreeCursorHook();
+    mRestoreInputMode.store(detail::kInputModeUndefined, std::memory_order_release);
+    mForcedMouseModeTransition.store(false, std::memory_order_release);
+    if (mBridge.phase() == TouchModePhase::Inactive) releaseFreeCursorHook();
 }
 
 TouchModeGate TouchCursorMod::buildGate() const {
     TouchModeGate gate;
     gate.desired         = mBridge.requested();
-    gate.running         = mRunning.load(std::memory_order_acquire);
+    gate.running         = mRunning.load(std::memory_order_acquire) && !mShuttingDown.load(std::memory_order_acquire);
     gate.inWorld         = mInWorld.load(std::memory_order_acquire);
     gate.foreground      = isGameForeground();
     gate.uiScreen        = mUiScreenOpen.load(std::memory_order_acquire);
     gate.hotbarOnlyTouch = mHotbarOnlyTouch.load(std::memory_order_acquire);
+    gate.inControlCustomization = mInControlCustomization.load(std::memory_order_acquire);
     return gate;
 }
 
 void TouchCursorMod::onBeforeUiRender() {
     if (!mRunning.load(std::memory_order_acquire)) return;
     guardedCall([&] {
-        auto client = ll::service::getClientInstance();
-        if (!client) return;
-        mHotbarOnlyTouch.store(client->getOptions().isHotbarOnlyTouch(), std::memory_order_release);
-        // currentScreenShouldStealMouse() is true on hud_screen and false on pause/inventory/chat screens.
-        mUiScreenOpen.store(!client->currentScreenShouldStealMouse(), std::memory_order_release);
+        if (auto client = ll::service::getClientInstance()) {
+            mHotbarOnlyTouch.store(client->getOptions().isHotbarOnlyTouch(), std::memory_order_release);
+            // currentScreenShouldStealMouse() is true on hud_screen and false on pause/inventory/chat screens.
+            mUiScreenOpen.store(!client->currentScreenShouldStealMouse(), std::memory_order_release);
+            mInControlCustomization.store(client->isInControlCustomization(), std::memory_order_release);
+        }
     });
 
     TouchModeGate const   gate   = buildGate();
     TouchModeReason const reason = evaluateTouchMode(gate);
     mBridge.setReason(reason);
-    if (reason == TouchModeReason::None) {
-        if (!mBridge.effective()) queueTransition(true);
-    } else if (mBridge.effective() || mBridge.cleanupPending()) {
-        queueTransition(false);
-    }
-    if (gate.foreground && mBridge.effective()) {
+    if (gate.foreground && (!gate.uiScreen || gate.inControlCustomization)
+        && mBridge.phase() == TouchModePhase::Active) {
         mBridge.pollMouse();
+    }
+    if (gate.foreground && shouldInterceptMouseAndCursor(mBridge.phase(), gate)) {
         std::uint64_t const now  = GetTickCount64();
         std::uint64_t       next = mNextCursorRefreshMs.load(std::memory_order_relaxed);
         if ((next == 0 || now >= next)
@@ -567,7 +1118,8 @@ void TouchCursorMod::onBeforeUiRender() {
 }
 
 void TouchCursorMod::onAfterUiRender() {
-    if (!mRunning.load(std::memory_order_acquire) || !mBridge.effective() || !isGameForeground()) return;
+    if (!mRunning.load(std::memory_order_acquire) || !isGameForeground()) return;
+    if (!shouldInterceptMouseAndCursor(mBridge.phase(), buildGate())) return;
     std::uint64_t const now  = GetTickCount64();
     std::uint64_t       next = mNextCursorRefreshMs.load(std::memory_order_relaxed);
     if ((next == 0 || now >= next)
@@ -576,179 +1128,6 @@ void TouchCursorMod::onAfterUiRender() {
         ensureFreeCursorOnWindowThread();
         ClipCursor(nullptr);
     }
-}
-
-bool TouchCursorMod::queueClientTask(std::function<void()> task, std::function<void(char const*)> onFailure) {
-    auto tracked = detail::trackedCallback(
-        mCallbacks,
-        CallbackDomain::Client,
-        [this, task = std::move(task), onFailure]() mutable {
-            if (!mRunning.load(std::memory_order_acquire)) return;
-            if (!guardedCall([&] { task(); })) {
-                if (onFailure) guardedCall([&] { onFailure("client_task_seh"); });
-            }
-        }
-    );
-    if (!tracked) {
-        if (onFailure) guardedCall([&] { onFailure("quiescing"); });
-        return false;
-    }
-    decltype(ll::service::getAppPlatform()) platform;
-    if (!guardedCall([&] { platform = ll::service::getAppPlatform(); }) || !platform) {
-        if (onFailure) guardedCall([&] { onFailure("no_app_platform"); });
-        return false;
-    }
-    std::function<void()> run = std::move(*tracked);
-    if (guardedCall([&] { platform->queueForMainThread_DEPRECATED(run); })) {
-        return true;
-    }
-    if (onFailure) guardedCall([&] { onFailure("queue_failed"); });
-    return false;
-}
-
-void TouchCursorMod::queueTransition(bool activate) {
-    if (!mRunning.load(std::memory_order_acquire) || mBridge.transitionPending()) return;
-    if (activate) {
-        if (mBridge.effective() || evaluateTouchMode(buildGate()) != TouchModeReason::None) return;
-    } else if (!mBridge.effective() && !mBridge.cleanupPending()) {
-        return;
-    }
-    if (!mBridge.tryBeginTransition()) return;
-    auto const generation = mBridge.generation();
-    try {
-        queueClientTask(
-            [this, activate, generation] { applyTransition(activate, generation); },
-            [this, activate](char const* reason) {
-                if (activate) {
-                    mBridge.request(false);
-                    mBridge.setReason(TouchModeReason::InjectionFailed);
-                }
-                mBridge.endTransition();
-                if (reason) getSelf().getLogger().warn("TouchCursor transition failed: {}", reason);
-            }
-        );
-    } catch (...) {
-        mBridge.endTransition();
-        if (activate) {
-            mBridge.request(false);
-            mBridge.setReason(TouchModeReason::InjectionFailed);
-        }
-    }
-}
-
-void TouchCursorMod::applyTransition(bool activate, std::uint64_t generation) {
-    if (generation != mBridge.generation()) {
-        mBridge.endTransition();
-        return;
-    }
-    if (activate) {
-        TouchModeReason const reason = evaluateTouchMode(buildGate());
-        if (reason != TouchModeReason::None) {
-            mBridge.setReason(reason);
-            mBridge.endTransition();
-            return;
-        }
-        auto client = ll::service::getClientInstance();
-        if (client) guardedCall([&] { client->releaseMouse(); });
-        ClipCursor(nullptr);
-        bool releasedMouseButton = false;
-        guardedCall([&] {
-            auto&       mouse = Mouse::_instance();
-            short const x     = mouse._x;
-            short const y     = mouse._y;
-            if (mouse._buttonStates[1] != 0 || mouse._buttonStates[2] != 0) {
-                InjectionScope injecting(mInjecting);
-                if (mouse._buttonStates[1] != 0) {
-                    mouse.feed(1, 0, x, y, 0, 0, true);
-                    releasedMouseButton = true;
-                }
-                if (mouse._buttonStates[2] != 0) {
-                    mouse.feed(2, 0, x, y, 0, 0, true);
-                    releasedMouseButton = true;
-                }
-            }
-        });
-        if (releasedMouseButton) flushRealInput();
-        guardedCall([&] {
-            auto& mouse = Mouse::_instance();
-            mouse._inputs.get().clear();
-            std::fill_n(mouse._buttonStates, std::size(mouse._buttonStates), 0);
-        });
-        if (!mBridge.start(generation)) {
-            if (client && mInWorld.load(std::memory_order_acquire) && isGameForeground()
-                && !mUiScreenOpen.load(std::memory_order_acquire)) {
-                guardedCall([&] { client->grabMouse(); });
-            }
-            mBridge.endTransition();
-            return;
-        }
-        if (!mBridge.requested()) {
-            if (mBridge.releasePointers()) flushRealInput();
-            mBridge.finishStop();
-            if (client && mInWorld.load(std::memory_order_acquire) && isGameForeground()
-                && !mUiScreenOpen.load(std::memory_order_acquire)) {
-                guardedCall([&] { client->grabMouse(); });
-            }
-            releaseFreeCursorHook();
-            mBridge.endTransition();
-            return;
-        }
-        ensureFreeCursorOnWindowThread();
-        flushRealInput();
-        mBridge.finishActivation();
-        flushRealInput();
-        mBridge.endTransition();
-        return;
-    }
-
-    if (mBridge.releasePointers()) flushRealInput();
-    mBridge.finishStop();
-    guardedCall([&] {
-        auto& mouse = Mouse::_instance();
-        mouse._inputs.get().clear();
-        std::fill_n(mouse._buttonStates, std::size(mouse._buttonStates), 0);
-        short x = static_cast<short>(mBridge.lastX());
-        short y = static_cast<short>(mBridge.lastY());
-        POINT cursor{};
-        if (GetCursorPos(&cursor)) {
-            HWND  window = GetForegroundWindow();
-            DWORD pid    = 0;
-            if (window) GetWindowThreadProcessId(window, &pid);
-            if (window && pid == GetCurrentProcessId() && ScreenToClient(window, &cursor)) {
-                x = static_cast<short>(std::clamp<LONG>(cursor.x, -32768L, 32767L));
-                y = static_cast<short>(std::clamp<LONG>(cursor.y, -32768L, 32767L));
-            }
-        }
-        InjectionScope injecting(mInjecting);
-        mouse.feed(0, 0, x, y, 0, 0, true);
-    });
-    flushRealInput();
-    auto client = ll::service::getClientInstance();
-    if (client && mInWorld.load(std::memory_order_acquire) && isGameForeground()
-        && !mUiScreenOpen.load(std::memory_order_acquire)) {
-        guardedCall([&] { client->grabMouse(); });
-    }
-    releaseFreeCursorHook();
-    mBridge.endTransition();
-}
-
-void TouchCursorMod::flushRealInput() {
-    if (!mInWorld.load(std::memory_order_acquire)) return;
-    try {
-        // Keep owning NonOwnerPointer wrappers outside raw SEH frames.
-        auto client = ll::service::getClientInstance();
-        if (!client) return;
-        bool hasPlayer = false;
-        if (!guardedCall([&] { hasPlayer = client->getLocalPlayer() != nullptr; }) || !hasPlayer) return;
-        auto handler = client->getMinecraftInput();
-        if (!handler) return;
-        auto&                                        mcGame = client->getMinecraftGame();
-        auto                                         cidMap = mcGame.retrieveCIDToClientMap();
-        Bedrock::NotNullNonOwnerPtr<IClientInstance> primaryClient{
-            Bedrock::NonOwnerPointer<IClientInstance>{client->mControlBlock, client}
-        };
-        guardedCall([&] { handler->tick(mcGame, primaryClient, cidMap, true); });
-    } catch (...) {}
 }
 
 bool TouchCursorMod::ensureFreeCursorOnWindowThread() {
@@ -847,21 +1226,106 @@ bool TouchCursorMod::setMouseHook(bool on, bool suspendThreads) {
 }
 
 bool TouchCursorMod::setInputTickHook(bool on, bool suspendThreads) {
+    auto unhookAll = [&] {
+        bool ok = true;
+        if (gTouchMapperTickHooked) {
+            if (TouchMapperTickHook::unhook(suspendThreads)) gTouchMapperTickHooked = false;
+            else ok = false;
+        }
+        if (gMouseMapperTickHooked) {
+            if (MouseMapperTickHook::unhook(suspendThreads)) gMouseMapperTickHooked = false;
+            else ok = false;
+        }
+        if (gInputTickHooked) {
+            if (InputTickHook::unhook(suspendThreads)) gInputTickHooked = false;
+            else ok = false;
+        }
+        return ok;
+    };
+
     if (on) {
         if (mInputTickHooked.load(std::memory_order_acquire)) return true;
-        if (InputTickHook::hook(suspendThreads) != 0) return false;
+        if (!gInputTickHooked) {
+            if (InputTickHook::hook(suspendThreads) != 0) return false;
+            gInputTickHooked = true;
+        }
+        if (!gMouseMapperTickHooked) {
+            if (MouseMapperTickHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gMouseMapperTickHooked = true;
+        }
+        if (!gTouchMapperTickHooked) {
+            if (TouchMapperTickHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gTouchMapperTickHooked = true;
+        }
         mInputTickHooked.store(true, std::memory_order_release);
         return true;
     }
-    if (!mInputTickHooked.exchange(false, std::memory_order_acq_rel)) return true;
-    if (!InputTickHook::unhook(suspendThreads)) {
-        mInputTickHooked.store(true, std::memory_order_release);
-        return false;
-    }
-    return true;
+
+    bool const ok = unhookAll();
+    if (ok) mInputTickHooked.store(false, std::memory_order_release);
+    return ok;
 }
 
 bool TouchCursorMod::setCursorHooks(bool on, bool suspendThreads) {
+    auto unhookAll = [&] {
+        bool ok = true;
+        if (gAppPlatformRefocusMouseHooked) {
+            if (AppPlatformRefocusMouseHook::unhook(suspendThreads)) gAppPlatformRefocusMouseHooked = false;
+            else ok = false;
+        }
+        if (gMcGameRefocusMouseHooked) {
+            if (MinecraftGameRefocusMouseHook::unhook(suspendThreads)) gMcGameRefocusMouseHooked = false;
+            else ok = false;
+        }
+        if (gMcGameGrabMouseHooked) {
+            if (MinecraftGameGrabMouseHook::unhook(suspendThreads)) gMcGameGrabMouseHooked = false;
+            else ok = false;
+        }
+        if (gRefocusMouseHooked) {
+            if (RefocusMouseHook::unhook(suspendThreads)) gRefocusMouseHooked = false;
+            else ok = false;
+        }
+        if (gReleaseMouseHooked) {
+            if (ReleaseMouseHook::unhook(suspendThreads)) gReleaseMouseHooked = false;
+            else ok = false;
+        }
+        if (gGrabMouseHooked) {
+            if (GrabMouseHook::unhook(suspendThreads)) gGrabMouseHooked = false;
+            else ok = false;
+        }
+        if (gShowCursorHooked) {
+            if (ll::memory::unhook(
+                    gShowCursorTarget,
+                    reinterpret_cast<ll::memory::FuncPtr>(&detourShowCursor),
+                    suspendThreads
+                )) {
+                gShowCursorHooked = false;
+                gOrigShowCursor   = nullptr;
+            } else {
+                ok = false;
+            }
+        }
+        if (gClipCursorHooked) {
+            if (ll::memory::unhook(
+                    gClipCursorTarget,
+                    reinterpret_cast<ll::memory::FuncPtr>(&detourClipCursor),
+                    suspendThreads
+                )) {
+                gClipCursorHooked = false;
+                gOrigClipCursor   = nullptr;
+            } else {
+                ok = false;
+            }
+        }
+        return ok;
+    };
+
     if (on) {
         if (mCursorHooked.load(std::memory_order_acquire)) return true;
         if (!gClipCursorHooked) {
@@ -897,76 +1361,58 @@ bool TouchCursorMod::setCursorHooks(bool on, bool suspendThreads) {
                        ll::memory::HookPriority::Normal,
                        suspendThreads
                    ) != 0) {
-                if (gClipCursorHooked
-                    && ll::memory::unhook(
-                        gClipCursorTarget,
-                        reinterpret_cast<ll::memory::FuncPtr>(&detourClipCursor),
-                        suspendThreads
-                    )) {
-                    gClipCursorHooked = false;
-                    gOrigClipCursor   = nullptr;
-                }
+                unhookAll();
                 return false;
             }
             gShowCursorHooked = true;
         }
         if (!gGrabMouseHooked) {
             if (GrabMouseHook::hook(suspendThreads) != 0) {
-                if (gShowCursorHooked
-                    && ll::memory::unhook(
-                        gShowCursorTarget,
-                        reinterpret_cast<ll::memory::FuncPtr>(&detourShowCursor),
-                        suspendThreads
-                    )) {
-                    gShowCursorHooked = false;
-                    gOrigShowCursor   = nullptr;
-                }
-                if (gClipCursorHooked
-                    && ll::memory::unhook(
-                        gClipCursorTarget,
-                        reinterpret_cast<ll::memory::FuncPtr>(&detourClipCursor),
-                        suspendThreads
-                    )) {
-                    gClipCursorHooked = false;
-                    gOrigClipCursor   = nullptr;
-                }
+                unhookAll();
                 return false;
             }
             gGrabMouseHooked = true;
+        }
+        if (!gReleaseMouseHooked) {
+            if (ReleaseMouseHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gReleaseMouseHooked = true;
+        }
+        if (!gRefocusMouseHooked) {
+            if (RefocusMouseHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gRefocusMouseHooked = true;
+        }
+        if (!gMcGameGrabMouseHooked) {
+            if (MinecraftGameGrabMouseHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gMcGameGrabMouseHooked = true;
+        }
+        if (!gMcGameRefocusMouseHooked) {
+            if (MinecraftGameRefocusMouseHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gMcGameRefocusMouseHooked = true;
+        }
+        if (!gAppPlatformRefocusMouseHooked) {
+            if (AppPlatformRefocusMouseHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gAppPlatformRefocusMouseHooked = true;
         }
         mCursorHooked.store(true, std::memory_order_release);
         return true;
     }
 
-    bool ok = true;
-    if (gGrabMouseHooked) {
-        if (GrabMouseHook::unhook(suspendThreads)) gGrabMouseHooked = false;
-        else ok = false;
-    }
-    if (gShowCursorHooked) {
-        if (ll::memory::unhook(
-                gShowCursorTarget,
-                reinterpret_cast<ll::memory::FuncPtr>(&detourShowCursor),
-                suspendThreads
-            )) {
-            gShowCursorHooked = false;
-            gOrigShowCursor   = nullptr;
-        } else {
-            ok = false;
-        }
-    }
-    if (gClipCursorHooked) {
-        if (ll::memory::unhook(
-                gClipCursorTarget,
-                reinterpret_cast<ll::memory::FuncPtr>(&detourClipCursor),
-                suspendThreads
-            )) {
-            gClipCursorHooked = false;
-            gOrigClipCursor   = nullptr;
-        } else {
-            ok = false;
-        }
-    }
+    bool const ok = unhookAll();
     if (ok) mCursorHooked.store(false, std::memory_order_release);
     return ok;
 }
@@ -986,13 +1432,87 @@ bool TouchCursorMod::setFocusHook(bool on, bool suspendThreads) {
     return true;
 }
 
+bool TouchCursorMod::setGameplayHook(bool on, bool suspendThreads) {
+    auto unhookAll = [&] {
+        bool ok = true;
+        if (gGetCurrentInputModeHooked) {
+            if (GetCurrentInputModeHook::unhook(suspendThreads)) gGetCurrentInputModeHooked = false;
+            else ok = false;
+        }
+        if (gTouchGameplayHooked) {
+            if (TouchGameplayAllowedHook::unhook(suspendThreads)) gTouchGameplayHooked = false;
+            else ok = false;
+        }
+        return ok;
+    };
+
+    if (on) {
+        if (mGameplayHooked.load(std::memory_order_acquire)) return true;
+        if (!gTouchGameplayHooked) {
+            if (TouchGameplayAllowedHook::hook(suspendThreads) != 0) return false;
+            gTouchGameplayHooked = true;
+        }
+        if (!gGetCurrentInputModeHooked) {
+            if (GetCurrentInputModeHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gGetCurrentInputModeHooked = true;
+        }
+        mGameplayHooked.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool const ok = unhookAll();
+    if (ok) mGameplayHooked.store(false, std::memory_order_release);
+    return ok;
+}
+
+bool TouchCursorMod::setProgressCircleHooks(bool on, bool suspendThreads) {
+    auto unhookAll = [&] {
+        bool ok = true;
+        if (gProgressFrameHooked) {
+            if (HudProgressFrameUpdateHook::unhook(suspendThreads)) gProgressFrameHooked = false;
+            else ok = false;
+        }
+        if (gDpiHooked) {
+            if (GetDpiHook::unhook(suspendThreads)) gDpiHooked = false;
+            else ok = false;
+        }
+        return ok;
+    };
+
+    if (on) {
+        if (mProgressHooksHooked.load(std::memory_order_acquire)) return true;
+        if (!gDpiHooked) {
+            if (GetDpiHook::hook(suspendThreads) != 0) return false;
+            gDpiHooked = true;
+        }
+        if (!gProgressFrameHooked) {
+            if (HudProgressFrameUpdateHook::hook(suspendThreads) != 0) {
+                unhookAll();
+                return false;
+            }
+            gProgressFrameHooked = true;
+        }
+        mProgressHooksHooked.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool const ok = unhookAll();
+    if (ok) mProgressHooksHooked.store(false, std::memory_order_release);
+    return ok;
+}
+
 bool TouchCursorMod::stopAllHooks(bool suspendThreads) {
-    bool const keyOk    = setKeyHooks(false, suspendThreads);
-    bool const mouseOk  = setMouseHook(false, suspendThreads);
-    bool const inputOk  = setInputTickHook(false, suspendThreads);
-    bool const cursorOk = setCursorHooks(false, suspendThreads);
-    bool const focusOk  = setFocusHook(false, suspendThreads);
-    return keyOk && mouseOk && inputOk && cursorOk && focusOk;
+    bool const keyOk      = setKeyHooks(false, suspendThreads);
+    bool const mouseOk    = setMouseHook(false, suspendThreads);
+    bool const inputOk    = setInputTickHook(false, suspendThreads);
+    bool const cursorOk   = setCursorHooks(false, suspendThreads);
+    bool const focusOk    = setFocusHook(false, suspendThreads);
+    bool const gameplayOk = setGameplayHook(false, suspendThreads);
+    bool const progressOk = setProgressCircleHooks(false, suspendThreads);
+    return keyOk && mouseOk && inputOk && cursorOk && focusOk && gameplayOk && progressOk;
 }
 
 bool TouchCursorMod::attachListeners(bool on) {
@@ -1028,6 +1548,8 @@ bool TouchCursorMod::drainCallbacks() {
     bool const input    = mInputTickHooked.load();
     bool const cursor   = mCursorHooked.load();
     bool const focus    = mFocusHooked.load();
+    bool const gameplay = mGameplayHooked.load();
+    bool const progress = mProgressHooksHooked.load();
     bool       detached = false;
 
     auto rollback = [&] {
@@ -1038,6 +1560,8 @@ bool TouchCursorMod::drainCallbacks() {
                 setInputTickHook(input);
                 setCursorHooks(cursor);
                 setFocusHook(focus);
+                setGameplayHook(gameplay);
+                setProgressCircleHooks(progress);
                 attachListeners(true);
             } catch (...) {}
         }

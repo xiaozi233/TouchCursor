@@ -37,9 +37,7 @@ void TouchBridge::request(bool on) {
         return;
     }
     mRequested.store(false, std::memory_order_release);
-    if (mEffective.load(std::memory_order_acquire)) {
-        mCleanupPending.store(true, std::memory_order_release);
-    } else {
+    if (mPhase.load(std::memory_order_acquire) == TouchModePhase::Inactive) {
         mReason.store(TouchModeReason::Disabled, std::memory_order_release);
     }
 }
@@ -48,11 +46,8 @@ void TouchBridge::toggle() { request(!mRequested.load(std::memory_order_acquire)
 
 void TouchBridge::resetLocalState() {
     mRequested.store(false, std::memory_order_release);
-    mEffective.store(false, std::memory_order_release);
-    mCleanupPending.store(false, std::memory_order_release);
-    mTransitionPending.store(false, std::memory_order_release);
+    mPhase.store(TouchModePhase::Inactive, std::memory_order_release);
     mUserPointerDown.store(false, std::memory_order_release);
-    mAnchorDown.store(false, std::memory_order_release);
     mOverflow.store(false, std::memory_order_release);
     mReason.store(TouchModeReason::Disabled, std::memory_order_release);
     mPhysicalEvents.reset();
@@ -70,26 +65,12 @@ void TouchBridge::resetLocalState() {
 
 void TouchBridge::bumpGeneration() { mGeneration.fetch_add(1, std::memory_order_acq_rel); }
 
-bool TouchBridge::tryBeginTransition() {
-    bool expected = false;
-    return mTransitionPending.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
-}
-
-bool TouchBridge::onMouseFeed(void const* self, bool injectingInput) {
-    // Pass physical touchscreens (Multitouch::_pointers) and our own internal
-    // feeds straight through; only swallow real Mouse::_instance() while active
-    // so MouseMapper does not steal InputMode back to Mouse.
-    if (self != &Mouse::_instance()) return false;
-    if (!mEffective.load(std::memory_order_acquire)) return false;
-    return !injectingInput;
-}
-
 void TouchBridge::queuePhysical(TouchPointerEvent const& event) {
     if (!mPhysicalEvents.push(event)) mOverflow.store(true, std::memory_order_release);
 }
 
 void TouchBridge::pollMouse() {
-    if (!mEffective.load(std::memory_order_acquire)) return;
+    if (mPhase.load(std::memory_order_acquire) != TouchModePhase::Active) return;
     HWND const window = GetForegroundWindow();
     if (!window) return;
     DWORD pid = 0;
@@ -173,50 +154,37 @@ bool TouchBridge::applyPointer(std::uint8_t slot, TouchPointerAction action, std
     return true;
 }
 
-bool TouchBridge::start(std::uint64_t expectedGeneration) {
-    if (expectedGeneration != mGeneration.load(std::memory_order_acquire)) return false;
-    if (mEffective.load(std::memory_order_acquire)) return true;
+bool TouchBridge::start() {
+    if (mPhase.load(std::memory_order_acquire) == TouchModePhase::Active) return true;
+    bumpGeneration();
+    mUserPointerDown.store(false, std::memory_order_release);
+    mOverflow.store(false, std::memory_order_release);
+    mPhysicalEvents.clear();
     try {
         auto& global = Multitouch::_inputs();
         global.clear();
         global.reserve(64);
-        for (std::uint8_t slot : {kTouchModeUserSlot, kTouchModeAnchorSlot}) {
-            auto& device = Multitouch::_pointers()[slot];
-            device._inputs.get().clear();
-            device._inputs.get().reserve(64);
-            device._index = -1;
-            std::fill_n(device._buttonStates, std::size(device._buttonStates), 0);
-            Multitouch::_wasEdgeTouch()[slot]          = false;
-            Multitouch::_wasPressed()[slot]            = false;
-            Multitouch::_wasPressedThisUpdate()[slot]  = false;
-            Multitouch::_wasReleased()[slot]           = false;
-            Multitouch::_wasReleasedThisUpdate()[slot] = false;
-        }
+        auto& device = Multitouch::_pointers()[kTouchModeUserSlot];
+        device._inputs.get().clear();
+        device._inputs.get().reserve(64);
+        device._index = -1;
+        std::fill_n(device._buttonStates, std::size(device._buttonStates), 0);
+        Multitouch::_wasEdgeTouch()[kTouchModeUserSlot]          = false;
+        Multitouch::_wasPressed()[kTouchModeUserSlot]            = false;
+        Multitouch::_wasPressedThisUpdate()[kTouchModeUserSlot]  = false;
+        Multitouch::_wasReleased()[kTouchModeUserSlot]           = false;
+        Multitouch::_wasReleasedThisUpdate()[kTouchModeUserSlot] = false;
     } catch (...) {
         mReason.store(TouchModeReason::InjectionFailed, std::memory_order_release);
         mRequested.store(false, std::memory_order_release);
         return false;
     }
-    if (!applyPointer(kTouchModeAnchorSlot, TouchPointerAction::Down, kTouchModeAnchorX, kTouchModeAnchorY)) {
-        stop();
-        mReason.store(TouchModeReason::InjectionFailed, std::memory_order_release);
-        mRequested.store(false, std::memory_order_release);
-        return false;
-    }
-    mAnchorDown.store(true, std::memory_order_release);
-    mEffective.store(true, std::memory_order_release);
-    mCleanupPending.store(false, std::memory_order_release);
+    mPhase.store(TouchModePhase::Active, std::memory_order_release);
     return true;
 }
 
-void TouchBridge::finishActivation() {
-    if (mAnchorDown.exchange(false, std::memory_order_acq_rel)) {
-        applyPointer(kTouchModeAnchorSlot, TouchPointerAction::Up, kTouchModeAnchorX, kTouchModeAnchorY);
-    }
-}
-
 bool TouchBridge::releasePointers() {
-    mEffective.store(false, std::memory_order_release);
+    mPhase.store(TouchModePhase::ExitingPointers, std::memory_order_release);
     bumpGeneration();
     bool emittedUp = false;
     if (mUserPointerDown.exchange(false, std::memory_order_acq_rel)) {
@@ -226,10 +194,6 @@ bool TouchBridge::releasePointers() {
                         static_cast<std::int16_t>(mLastX.load(std::memory_order_relaxed)),
                         static_cast<std::int16_t>(mLastY.load(std::memory_order_relaxed))
                     )
-                 || emittedUp;
-    }
-    if (mAnchorDown.exchange(false, std::memory_order_acq_rel)) {
-        emittedUp = applyPointer(kTouchModeAnchorSlot, TouchPointerAction::Up, kTouchModeAnchorX, kTouchModeAnchorY)
                  || emittedUp;
     }
     return emittedUp;
@@ -242,9 +206,9 @@ void TouchBridge::finishStop() {
         Multitouch::_wasPressedThisUpdate()[slot]  = false;
         Multitouch::_wasReleasedThisUpdate()[slot] = false;
     }
-    mEffective.store(false, std::memory_order_release);
-    mCleanupPending.store(false, std::memory_order_release);
+    mPhysicalEvents.clear();
     mOverflow.store(false, std::memory_order_release);
+    mPhase.store(TouchModePhase::Inactive, std::memory_order_release);
 }
 
 void TouchBridge::stop() {
@@ -253,7 +217,7 @@ void TouchBridge::stop() {
 }
 
 bool TouchBridge::onFrame(std::uint64_t nowMs) {
-    if (!mEffective.load(std::memory_order_acquire)) return false;
+    if (mPhase.load(std::memory_order_acquire) != TouchModePhase::Active) return false;
     if (mInFrame.test_and_set(std::memory_order_acquire)) return false;
     FlagGuard inFrameGuard{mInFrame};
 

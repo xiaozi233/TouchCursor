@@ -11,10 +11,15 @@
 
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <mutex>
 
+class IClientInstance;
+
 namespace touch_cursor {
+
+struct TickTransitionState {
+    bool finishStopAfterOrigin = false;
+};
 
 class TouchCursorMod {
 public:
@@ -29,14 +34,27 @@ public:
     bool disable();
 
     // Hook entry points (called from installed detours).
-    [[nodiscard]] bool allowCursorClip() const;
-    [[nodiscard]] bool allowCursorHide() const;
-    bool               handleHotkey(int keyCode, bool down, bool hardwareOrigin);
-    bool               handleMouseFeed(void const* self);
-    void               beforeInputHandlerTick();
-    void               onAppFocusLost();
-    void               noteClipCursorThread(bool nonNull);
-    void               noteShowCursorThread(bool hide);
+    [[nodiscard]] bool      allowCursorClip() const;
+    [[nodiscard]] bool      allowCursorHide() const;
+    [[nodiscard]] bool      touchSettingsAvailable() const;
+    [[nodiscard]] bool      touchGameplayRequested() const;
+    [[nodiscard]] bool      shouldSuppressTouchGameplay() const;
+    [[nodiscard]] bool      shouldForceTouchMapperActive() const;
+    [[nodiscard]] bool      shouldForceMouseModeTransition();
+    [[nodiscard]] bool      shouldBlockMouseMapper();
+    [[nodiscard]] int       restoreReportedInputMode(int realMode);
+    [[nodiscard]] bool      shouldReportTouchInputMode(IClientInstance const* client) const;
+    void                    clearPendingMouseInputs();
+    void                    requestCursorUnclip();
+    void                    syncUiStateFromClient(IClientInstance* client);
+    int                     prepareProgressCircleRebuild();
+    bool                    handleHotkey(int keyCode, bool down, bool hardwareOrigin);
+    detail::MouseFeedAction handleMouseFeed(void const* self);
+    TickTransitionState     beforeInputHandlerTick(IClientInstance* client);
+    void                    afterInputHandlerTick(IClientInstance* client, TickTransitionState state);
+    void                    onAppFocusLost();
+    void                    noteClipCursorThread(bool nonNull);
+    void                    noteShowCursorThread(bool hide);
 
     detail::CallbackLifecycle& callbacks() { return mCallbacks; }
 
@@ -46,6 +64,8 @@ private:
     bool setInputTickHook(bool on, bool suspendThreads = true);
     bool setCursorHooks(bool on, bool suspendThreads = true);
     bool setFocusHook(bool on, bool suspendThreads = true);
+    bool setGameplayHook(bool on, bool suspendThreads = true);
+    bool setProgressCircleHooks(bool on, bool suspendThreads = true);
     bool stopAllHooks(bool suspendThreads = true);
 
     bool attachListeners(bool on);
@@ -58,11 +78,8 @@ private:
     void                  onBeforeUiRender();
     void                  onAfterUiRender();
     void                  requestOff();
+    void                  captureRestoreInputMode(IClientInstance* client);
     detail::TouchModeGate buildGate() const;
-    void                  queueTransition(bool activate);
-    void                  applyTransition(bool activate, std::uint64_t generation);
-    bool                  queueClientTask(std::function<void()> task, std::function<void(char const*)> onFailure);
-    void                  flushRealInput();
 
     ll::mod::NativeMod&       mSelf;
     ModConfig                 mConfig;
@@ -70,12 +87,19 @@ private:
 
     std::mutex       mDisableMutex;
     std::atomic_bool mRunning{false};
+    std::atomic_bool mShuttingDown{false};
     std::atomic_bool mInWorld{false};
     std::atomic_bool mInjecting{false};
     std::atomic_bool mHotkeyDown{false};
     std::atomic_bool mHotbarOnlyTouch{false};
     std::atomic_bool mUiScreenOpen{false};
+    std::atomic_bool mInControlCustomization{false};
     std::atomic_bool mLoggedHotbarOnlyHint{false};
+    // Pre-touch input mode captured before synthetic touch injection starts.
+    // Kept until InputHandler really leaves Touch, so the touch HUD can hide
+    // in the same frame the user toggles touch mode off.
+    std::atomic<int> mRestoreInputMode{detail::kInputModeUndefined};
+    std::atomic_bool mForcedMouseModeTransition{false};
 
     std::atomic_bool mKeyDownHooked{false};
     std::atomic_bool mKeyUpHooked{false};
@@ -83,6 +107,8 @@ private:
     std::atomic_bool mInputTickHooked{false};
     std::atomic_bool mCursorHooked{false};
     std::atomic_bool mFocusHooked{false};
+    std::atomic_bool mGameplayHooked{false};
+    std::atomic_bool mProgressHooksHooked{false};
 
     std::mutex                 mCursorHookMutex;
     HHOOK                      mCursorHook     = nullptr;
@@ -90,6 +116,7 @@ private:
     std::atomic<DWORD>         mClipCursorThread{0};
     std::atomic<DWORD>         mHideCursorThread{0};
     std::atomic<std::uint64_t> mNextCursorRefreshMs{0};
+    std::atomic<int>           mLastProgressCircleDpi{-1};
 
     TouchBridge mBridge{mInjecting};
 

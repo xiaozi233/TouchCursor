@@ -18,29 +18,22 @@ public:
     void resetLocalState();
     void bumpGeneration();
     void setReason(detail::TouchModeReason reason) { mReason.store(reason, std::memory_order_release); }
+    void setPhase(detail::TouchModePhase phase) { mPhase.store(phase, std::memory_order_release); }
 
-    bool tryBeginTransition();
-    void endTransition() { mTransitionPending.store(false, std::memory_order_release); }
-
-    // Returns true when the event must be swallowed before reaching MouseDevice::feed.
-    bool onMouseFeed(void const* self, bool injectingInput);
-
-    bool start(std::uint64_t expectedGeneration);
-    void finishActivation();
+    bool start();
     void pollMouse();
-    // Phase 1 of stop: stop routing, bump generation, and synthesize UP if a
-    // pointer is held. Returns true if an UP was emitted and should be flushed
-    // into MinecraftInputHandler::tick before finishStop().
+    // Phase 1 of stop: bump generation, move to ExitingPointers, and synthesize
+    // UP if a pointer is held. Returns true if an UP was emitted and should be
+    // flushed into MinecraftInputHandler::tick before finishStop().
     bool releasePointers();
-    // Phase 2 of stop: reset Multitouch globals and clear remaining flags.
+    // Phase 2 of stop: reset Multitouch globals and set phase to Inactive.
     void finishStop();
     void stop();
     bool onFrame(std::uint64_t nowMs);
 
     bool                    requested() const { return mRequested.load(std::memory_order_acquire); }
-    bool                    effective() const { return mEffective.load(std::memory_order_acquire); }
-    bool                    cleanupPending() const { return mCleanupPending.load(std::memory_order_acquire); }
-    bool                    transitionPending() const { return mTransitionPending.load(std::memory_order_acquire); }
+    detail::TouchModePhase  phase() const { return mPhase.load(std::memory_order_acquire); }
+    bool                    effective() const { return phase() == detail::TouchModePhase::Active; }
     detail::TouchModeReason reason() const { return mReason.load(std::memory_order_acquire); }
     std::uint64_t           generation() const { return mGeneration.load(std::memory_order_acquire); }
     int                     lastX() const { return mLastX.load(std::memory_order_relaxed); }
@@ -52,11 +45,8 @@ private:
 
     std::atomic_bool&                    mInjecting;
     std::atomic_bool                     mRequested{false};
-    std::atomic_bool                     mEffective{false};
-    std::atomic_bool                     mCleanupPending{false};
-    std::atomic_bool                     mTransitionPending{false};
+    std::atomic<detail::TouchModePhase>  mPhase{detail::TouchModePhase::Inactive};
     std::atomic_bool                     mUserPointerDown{false};
-    std::atomic_bool                     mAnchorDown{false};
     std::atomic_bool                     mOverflow{false};
     std::atomic<detail::TouchModeReason> mReason{detail::TouchModeReason::Disabled};
     std::atomic<std::uint64_t>           mGeneration{1};
