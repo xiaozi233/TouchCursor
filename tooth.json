@@ -1,7 +1,7 @@
 {
     "format_version": 2,
     "tooth": "github.com/local/TouchCursor",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "info": {
         "name": "TouchCursor",
         "description": "Toggle Minecraft Bedrock native touch controls with a free mouse cursor (default F8).",
