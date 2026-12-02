@@ -1,0 +1,17 @@
+{
+    "format_version": 2,
+    "header": {
+        "name": "TouchCursor Localization",
+        "description": "Translations for the TouchCursor key binding",
+        "uuid": "4dff63da-4fb7-4a7e-8100-c29887473dd7",
+        "version": [1, 0, 0],
+        "min_engine_version": [1, 26, 0]
+    },
+    "modules": [
+        {
+            "type": "resources",
+            "uuid": "f0a640c3-ace7-499b-a676-37f274263049",
+            "version": [1, 0, 0]
+        }
+    ]
+}

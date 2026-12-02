@@ -3,7 +3,9 @@
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/client/ClientExitLevelEvent.h"
 #include "ll/api/event/client/ClientJoinLevelEvent.h"
+#include "ll/api/event/input/KeyInputEvent.h"
 #include "ll/api/event/render/UIRenderEvent.h"
+#include "ll/api/input/KeyRegistry.h"
 #include "ll/api/memory/Hook.h"
 #include "ll/api/mod/RegisterHelper.h"
 #include "ll/api/service/TargetedBedrock.h"
@@ -16,6 +18,8 @@
 #include "mc/client/gui/SceneType.h"
 #include "mc/client/gui/controls/renderers/HudProgressRenderer.h"
 #include "mc/client/input/ClientInputHandler.h"
+#include "mc/client/input/Keymapping.h"
+#include "mc/client/input/KeyboardRemappingLayout.h"
 #include "mc/client/input/MinecraftInputHandler.h"
 #include "mc/client/options/IOptionRegistry.h"
 #include "mc/deps/application/AppPlatform.h"
@@ -27,7 +31,6 @@
 #include "mc/deps/input/MouseDevice.h"
 #include "mc/deps/input/MouseMapper.h"
 #include "mc/deps/input/TouchMapper.h"
-#include "mc/deps/input/win/HIDControllerGameCoreDesktop.h"
 
 #include <tlhelp32.h>
 
@@ -275,42 +278,6 @@ bool callbackReturnsComplete(bool entryFence) {
 }
 
 } // namespace
-
-LL_TYPE_INSTANCE_HOOK(
-    KeyDownHook,
-    ll::memory::HookPriority::Normal,
-    HIDControllerGameCoreDesktop,
-    &HIDControllerGameCoreDesktop::$onKeyDown,
-    void,
-    int                                                 keyCode,
-    Bedrock::Input::KeyboardEventProcessor::InputOrigin inputOrigin
-) {
-    auto&                    mod = TouchCursorMod::getInstance();
-    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Key);
-    if (scope.admitted()
-        && mod.handleHotkey(
-            keyCode,
-            true,
-            inputOrigin == Bedrock::Input::KeyboardEventProcessor::InputOrigin::Hardware
-        )) {
-        return;
-    }
-    origin(keyCode, inputOrigin);
-};
-
-LL_TYPE_INSTANCE_HOOK(
-    KeyUpHook,
-    ll::memory::HookPriority::Normal,
-    HIDControllerGameCoreDesktop,
-    &HIDControllerGameCoreDesktop::$onKeyUp,
-    void,
-    int keyCode
-) {
-    auto&                    mod = TouchCursorMod::getInstance();
-    CallbackLifecycle::Scope scope(mod.callbacks(), CallbackDomain::Key);
-    if (scope.admitted()) mod.handleHotkey(keyCode, false, false);
-    origin(keyCode);
-};
 
 LL_TYPE_INSTANCE_HOOK(
     MouseFeedHook,
@@ -614,12 +581,44 @@ TouchCursorMod& TouchCursorMod::getInstance() {
 bool TouchCursorMod::load() {
     mConfig = loadOrCreateConfig(getSelf().getConfigDir() / "config.json");
     mBridge.setMinTapHoldMs(mConfig.minTapHoldMs);
+    registerToggleKey();
     getSelf().getLogger().info(
-        "TouchCursor loaded (hotkey=0x{:02X}, min_tap_hold_ms={}ms)",
+        "TouchCursor loaded (default hotkey=0x{:02X}, min_tap_hold_ms={}ms)",
         mConfig.hotkey,
         mConfig.minTapHoldMs
     );
     return true;
+}
+
+void TouchCursorMod::registerToggleKey() {
+    // Same registration dmf-mpk uses: the key becomes a game key mapping
+    // ("key.TouchCursor.toggle"), shows up in Settings > Keyboard & Mouse >
+    // Mappings and is persisted by the game in options.txt. Event dispatch is
+    // done through KeyInputEvent rather than KeyHandle handlers so a mod
+    // unload/reload (which invalidates the handle) cannot kill the hotkey.
+    mToggleAction.clear();
+    mCachedToggleKeyCode.store(0, std::memory_order_release);
+    try {
+        auto& registry = ll::input::KeyRegistry::getInstance();
+        auto& key      = registry.getOrCreateKey(
+            detail::kToggleKeyName,
+            {mConfig.hotkey},
+            true,
+            ll::mod::NativeMod::current()
+        );
+        mToggleAction = "key." + key.getFullName();
+        getSelf().getLogger().info(
+            "Registered remappable hotkey {} (default VK 0x{:02X})",
+            mToggleAction,
+            mConfig.hotkey
+        );
+    } catch (...) {
+        mToggleAction = "key.TouchCursor.toggle";
+        getSelf().getLogger().warn(
+            "KeyRegistry registration failed; falling back to config hotkey 0x{:02X}",
+            mConfig.hotkey
+        );
+    }
 }
 
 bool TouchCursorMod::enable() {
@@ -637,19 +636,19 @@ bool TouchCursorMod::enable() {
         mAfterUiListener.reset();
         mJoinListener.reset();
         mExitListener.reset();
+        mKeyInputListener.reset();
         releaseFreeCursorHook();
         stopAllHooks();
     };
 
     try {
-        bool const keyOk      = setKeyHooks(true);
         bool const mouseOk    = setMouseHook(true);
         bool const inputOk    = setInputTickHook(true);
         bool const cursorOk   = setCursorHooks(true);
         bool const focusOk    = setFocusHook(true);
         bool const gameplayOk = setGameplayHook(true);
         bool const progressOk = setProgressCircleHooks(true);
-        if (!(keyOk && mouseOk && inputOk && cursorOk && focusOk && gameplayOk && progressOk)) {
+        if (!(mouseOk && inputOk && cursorOk && focusOk && gameplayOk && progressOk)) {
             cleanupOnError("hook installation failed");
             return false;
         }
@@ -685,6 +684,12 @@ bool TouchCursorMod::enable() {
             mInWorld.store(false, std::memory_order_release);
             mInControlCustomization.store(false, std::memory_order_release);
             requestOff();
+        });
+        mKeyInputListener = bus.emplaceListener<ll::event::KeyInputEvent>([this](ll::event::KeyInputEvent& event) {
+            CallbackLifecycle::Scope scope(mCallbacks, CallbackDomain::Key);
+            if (scope.admitted() && handleToggleKeyEvent(event.keyCode(), event.isDown())) {
+                event.cancel();
+            }
         });
         return true;
     } catch (std::exception const& e) {
@@ -733,10 +738,12 @@ bool TouchCursorMod::disable() {
     mBridge.resetLocalState();
     releaseFreeCursorHook();
     mHotkeyDown.store(false, std::memory_order_release);
+    mCachedToggleKeyCode.store(0, std::memory_order_release);
     mBeforeUiListener.reset();
     mAfterUiListener.reset();
     mJoinListener.reset();
     mExitListener.reset();
+    mKeyInputListener.reset();
     return true;
 }
 
@@ -915,16 +922,49 @@ int TouchCursorMod::prepareProgressCircleRebuild() {
     return targetDpi;
 }
 
-bool TouchCursorMod::handleHotkey(int keyCode, bool down, bool hardwareOrigin) {
-    if (keyCode != mConfig.hotkey) return false;
+int TouchCursorMod::resolveToggleKeyCode() {
+    bool found = false;
+    int  code  = 0;
+    bool const read = guardedCall([&] {
+        auto client = ll::service::getClientInstance();
+        if (!client) return;
+        auto layout = client->getOptions().getCurrentKeyboardRemapping();
+        if (!layout) return;
+        for (auto const& mapping : *layout->mKeymappings) {
+            if (*mapping.mAction != mToggleAction) continue;
+            found = true;
+            // isAssigned() is false when the player explicitly unbound it (0);
+            // keep it unbound instead of resurrecting the config default.
+            if (!mapping.isAssigned()) return;
+            auto const& keys = *mapping.mKeys;
+            if (!keys.empty()) code = keys.front();
+            return;
+        }
+    });
+    if (!read || !found) return mConfig.hotkey; // layout not populated yet
+    return code > 0 ? code : 0;
+}
+
+bool TouchCursorMod::handleToggleKeyEvent(int keyCode, bool down) {
+    if (keyCode <= 0 || !mRunning.load(std::memory_order_acquire)
+        || mShuttingDown.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    // Resolve lazily and re-resolve on a miss so a rebind in the game's
+    // settings applies to the very next key press without polling every frame.
+    int bound = mCachedToggleKeyCode.load(std::memory_order_acquire);
+    if (bound != keyCode) {
+        bound = resolveToggleKeyCode();
+        mCachedToggleKeyCode.store(bound, std::memory_order_release);
+    }
+    if (keyCode != bound) return false;
+
     if (!down) {
         mHotkeyDown.store(false, std::memory_order_release);
-        return false;
+        return false; // key-up always passes through, as before
     }
-    if (!hardwareOrigin || !mRunning.load(std::memory_order_acquire) || mShuttingDown.load(std::memory_order_acquire)
-        || !mInWorld.load(std::memory_order_acquire)) {
-        return false;
-    }
+    if (!mInWorld.load(std::memory_order_acquire)) return false;
     if (mHotkeyDown.exchange(true, std::memory_order_acq_rel)) return true;
     bool const enabling = !mBridge.requested();
     if (enabling && mHotbarOnlyTouch.load(std::memory_order_acquire)) {
@@ -1179,35 +1219,6 @@ void TouchCursorMod::releaseFreeCursorHook() {
         mCursorThreadId = 0;
     }
     if (hook) UnhookWindowsHookEx(hook);
-}
-
-bool TouchCursorMod::setKeyHooks(bool on, bool suspendThreads) {
-    if (on) {
-        if (!mKeyDownHooked.load(std::memory_order_acquire)) {
-            if (KeyDownHook::hook(suspendThreads) != 0) return false;
-            mKeyDownHooked.store(true, std::memory_order_release);
-        }
-        if (!mKeyUpHooked.load(std::memory_order_acquire)) {
-            if (KeyUpHook::hook(suspendThreads) != 0) {
-                if (mKeyDownHooked.exchange(false, std::memory_order_acq_rel)) {
-                    if (!KeyDownHook::unhook(suspendThreads)) mKeyDownHooked.store(true, std::memory_order_release);
-                }
-                return false;
-            }
-            mKeyUpHooked.store(true, std::memory_order_release);
-        }
-        return true;
-    }
-    bool upOk = true, downOk = true;
-    if (mKeyUpHooked.exchange(false, std::memory_order_acq_rel)) {
-        upOk = KeyUpHook::unhook(suspendThreads);
-        if (!upOk) mKeyUpHooked.store(true, std::memory_order_release);
-    }
-    if (mKeyDownHooked.exchange(false, std::memory_order_acq_rel)) {
-        downOk = KeyDownHook::unhook(suspendThreads);
-        if (!downOk) mKeyDownHooked.store(true, std::memory_order_release);
-    }
-    return upOk && downOk;
 }
 
 bool TouchCursorMod::setMouseHook(bool on, bool suspendThreads) {
@@ -1505,14 +1516,13 @@ bool TouchCursorMod::setProgressCircleHooks(bool on, bool suspendThreads) {
 }
 
 bool TouchCursorMod::stopAllHooks(bool suspendThreads) {
-    bool const keyOk      = setKeyHooks(false, suspendThreads);
     bool const mouseOk    = setMouseHook(false, suspendThreads);
     bool const inputOk    = setInputTickHook(false, suspendThreads);
     bool const cursorOk   = setCursorHooks(false, suspendThreads);
     bool const focusOk    = setFocusHook(false, suspendThreads);
     bool const gameplayOk = setGameplayHook(false, suspendThreads);
     bool const progressOk = setProgressCircleHooks(false, suspendThreads);
-    return keyOk && mouseOk && inputOk && cursorOk && focusOk && gameplayOk && progressOk;
+    return mouseOk && inputOk && cursorOk && focusOk && gameplayOk && progressOk;
 }
 
 bool TouchCursorMod::attachListeners(bool on) {
@@ -1531,19 +1541,19 @@ bool TouchCursorMod::attachListeners(bool on) {
     apply(mAfterUiListener, ll::event::getEventId<ll::event::AfterUIRenderEvent>);
     apply(mJoinListener, ll::event::getEventId<ll::event::client::ClientJoinLevelEvent>);
     apply(mExitListener, ll::event::getEventId<ll::event::client::ClientExitLevelEvent>);
+    apply(mKeyInputListener, ll::event::getEventId<ll::event::KeyInputEvent>);
     return ok;
 }
 
 bool TouchCursorMod::listenersReleased() const {
     return mBeforeUiListener.use_count() <= 1 && mAfterUiListener.use_count() <= 1 && mJoinListener.use_count() <= 1
-        && mExitListener.use_count() <= 1;
+        && mExitListener.use_count() <= 1 && mKeyInputListener.use_count() <= 1;
 }
 
 bool TouchCursorMod::drainCallbacks() {
     if (CallbackLifecycle::insideCallback()) return false;
     if (!mCallbacks.close()) return false;
 
-    bool const key      = mKeyDownHooked.load() || mKeyUpHooked.load();
     bool const mouse    = mMouseHooked.load();
     bool const input    = mInputTickHooked.load();
     bool const cursor   = mCursorHooked.load();
@@ -1555,7 +1565,6 @@ bool TouchCursorMod::drainCallbacks() {
     auto rollback = [&] {
         if (detached) {
             try {
-                setKeyHooks(key);
                 setMouseHook(mouse);
                 setInputTickHook(input);
                 setCursorHooks(cursor);

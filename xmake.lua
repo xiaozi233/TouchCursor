@@ -50,3 +50,19 @@ target("TouchCursor")
     add_headerfiles("src/**.h")
     add_files("src/**.cpp")
     add_includedirs("src")
+    -- Ship the resource pack (key-binding translations) next to the DLL.
+    -- LeviLamina reads mods/<Mod>/resource_packs/<pack>/ as a resource pack.
+    after_build(function (target)
+        local root = os.projectdir()
+        local packdir = path.join(root, "bin", target:name(), "resource_packs", "TouchCursorLang")
+        if os.isfile(packdir) then
+            os.rm(packdir)
+        end
+        os.mkdir(path.join(packdir, "texts"))
+        os.cp(path.join(root, "resource_packs", "TouchCursorLang", "manifest.json"), packdir)
+        os.cp(path.join(root, "resource_packs", "TouchCursorLang", "texts", "*.lang"), path.join(packdir, "texts"))
+        os.cp(
+            path.join(root, "resource_packs", "TouchCursorLang", "texts", "languages.json"),
+            path.join(packdir, "texts")
+        )
+    end)

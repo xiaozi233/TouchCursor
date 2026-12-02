@@ -209,7 +209,8 @@ private:
 
 constexpr std::uint8_t  kTouchModeUserSlot      = 0;
 constexpr std::uint8_t  kTouchModePointerSlots  = 12;
-constexpr int           kDefaultHotkey          = 0x77; // VK_F8
+constexpr char const*   kToggleKeyName          = "toggle"; // -> key.TouchCursor.toggle
+constexpr int           kDefaultHotkey          = 0x77;     // VK_F8
 constexpr std::uint32_t kDefaultMinTapHoldMs    = 80;
 constexpr std::uint32_t kDefaultCursorRefreshMs = 250;
 

@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <string>
 
 class IClientInstance;
 
@@ -48,7 +49,9 @@ public:
     void                    requestCursorUnclip();
     void                    syncUiStateFromClient(IClientInstance* client);
     int                     prepareProgressCircleRebuild();
-    bool                    handleHotkey(int keyCode, bool down, bool hardwareOrigin);
+    // Returns true when the event belongs to the toggle binding and must be
+    // swallowed (key-down while in world); key-up is always passed through.
+    bool                    handleToggleKeyEvent(int keyCode, bool down);
     detail::MouseFeedAction handleMouseFeed(void const* self);
     TickTransitionState     beforeInputHandlerTick(IClientInstance* client);
     void                    afterInputHandlerTick(IClientInstance* client, TickTransitionState state);
@@ -59,7 +62,6 @@ public:
     detail::CallbackLifecycle& callbacks() { return mCallbacks; }
 
 private:
-    bool setKeyHooks(bool on, bool suspendThreads = true);
     bool setMouseHook(bool on, bool suspendThreads = true);
     bool setInputTickHook(bool on, bool suspendThreads = true);
     bool setCursorHooks(bool on, bool suspendThreads = true);
@@ -81,6 +83,12 @@ private:
     void                  captureRestoreInputMode(IClientInstance* client);
     detail::TouchModeGate buildGate() const;
 
+    // Registers "key.TouchCursor.toggle" with LeviLamina's KeyRegistry so the
+    // player can rebind it in the game's keyboard settings, and resolves the
+    // key code the layout currently maps to that action.
+    void registerToggleKey();
+    int  resolveToggleKeyCode();
+
     ll::mod::NativeMod&       mSelf;
     ModConfig                 mConfig;
     detail::CallbackLifecycle mCallbacks;
@@ -101,8 +109,11 @@ private:
     std::atomic<int> mRestoreInputMode{detail::kInputModeUndefined};
     std::atomic_bool mForcedMouseModeTransition{false};
 
-    std::atomic_bool mKeyDownHooked{false};
-    std::atomic_bool mKeyUpHooked{false};
+    // "key." + KeyRegistry full name, e.g. "key.TouchCursor.toggle".
+    // Empty when registration failed; the config key is then used directly.
+    std::string      mToggleAction;
+    std::atomic<int> mCachedToggleKeyCode{0};
+
     std::atomic_bool mMouseHooked{false};
     std::atomic_bool mInputTickHooked{false};
     std::atomic_bool mCursorHooked{false};
@@ -124,6 +135,7 @@ private:
     ll::event::ListenerPtr mAfterUiListener;
     ll::event::ListenerPtr mJoinListener;
     ll::event::ListenerPtr mExitListener;
+    ll::event::ListenerPtr mKeyInputListener;
 };
 
 } // namespace touch_cursor
